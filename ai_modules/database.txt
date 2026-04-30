@@ -1,0 +1,94 @@
+===== FILE: database/database.py =====
+import sqlite3
+import pymongo
+from config import DB_URI, DB_NAME
+
+dbclient  = pymongo.MongoClient(DB_URI)
+_db       = dbclient[DB_NAME]
+user_data = _db["users"]
+fsub_data = _db["fsub_channels"]
+
+SQLITE_PATH = "database/anilist_ledger.db"
+
+def _init_sqlite():
+    con = sqlite3.connect(SQLITE_PATH)
+    cur = con.cursor()
+    con.execute('PRAGMA journal_mode=WAL;')
+    con.execute('PRAGMA journal_mode=WAL;')
+    cur.executescript("""
+        CREATE TABLE IF NOT EXISTS anime_channels (
+            anilist_id   INTEGER PRIMARY KEY,
+            title        TEXT,
+            channel_id   INTEGER,
+            invite_link  TEXT,
+            synced       INTEGER DEFAULT 0,
+            bot_id       TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS synced_episodes (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            anilist_id   INTEGER,
+            season       INTEGER,
+            episode      INTEGER,
+            dump_msg_id  INTEGER,
+            sub_msg_id   INTEGER,
+            UNIQUE(anilist_id, season, episode)
+        );
+    """)
+    con.commit()
+    con.close()
+
+_init_sqlite()
+
+def _con(): return sqlite3.connect(SQLITE_PATH)
+
+def ledger_set_channel(anilist_id: int, title: str, channel_id: int, invite_link: str, bot_id: str = ""):
+    with _con() as con:
+        con.execute("INSERT OR REPLACE INTO anime_channels (anilist_id, title, channel_id, invite_link, synced, bot_id) VALUES (?,?,?,?,?,?)",
+                    (anilist_id, title, channel_id, invite_link, 0, bot_id))
+
+def ledger_get_channel(anilist_id: int):
+    with _con() as con:
+        con.row_factory = sqlite3.Row
+        cur = con.cursor()
+        cur.execute("SELECT * FROM anime_channels WHERE anilist_id=?", (anilist_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+def ledger_mark_synced(anilist_id: int, status: int = 1):
+    with _con() as con: con.execute("UPDATE anime_channels SET synced=? WHERE anilist_id=?", (status, anilist_id))
+
+def ledger_episode_exists(anilist_id: int, season: int, episode: int) -> bool:
+    with _con() as con:
+        cur = con.cursor()
+        cur.execute("SELECT 1 FROM synced_episodes WHERE anilist_id=? AND season=? AND episode=?", (anilist_id, season, episode))
+        return cur.fetchone() is not None
+
+def ledger_add_episode(anilist_id: int, season: int, episode: int, dump_msg_id: int, sub_msg_id: int):
+    with _con() as con:
+        con.execute("INSERT OR IGNORE INTO synced_episodes (anilist_id, season, episode, dump_msg_id, sub_msg_id) VALUES (?,?,?,?,?)",
+                    (anilist_id, season, episode, dump_msg_id, sub_msg_id))
+
+async def present_user(user_id: int) -> bool: return bool(user_data.find_one({"_id": user_id}))
+async def add_user(user_id: int):
+    if not await present_user(user_id): user_data.insert_one({"_id": user_id})
+
+async def full_userbase() -> list[int]:
+    return [d["_id"] for d in user_data.find()]
+
+async def del_user(user_id: int):
+    user_data.delete_one({"_id": user_id})
+
+async def get_fsub_channels() -> list[dict]:
+    return list(fsub_data.find({}))
+
+async def add_fsub_channel(channel_id: int, invite_link: str = None, title: str = None):
+    if not fsub_data.find_one({"_id": channel_id}):
+        fsub_data.insert_one({"_id": channel_id, "invite_link": invite_link, "title": title})
+
+async def update_fsub_link(channel_id: int, invite_link: str):
+    fsub_data.update_one({"_id": channel_id}, {"$set": {"invite_link": invite_link}})
+
+async def remove_fsub_channel(channel_id: int):
+    fsub_data.delete_one({"_id": channel_id})
+
+

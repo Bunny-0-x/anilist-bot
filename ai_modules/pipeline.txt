@@ -1,0 +1,411 @@
+===== FILE: pipeline/worker.py =====
+import asyncio
+import os
+import json
+import logging
+import signal
+from pipeline.job_queue import pop_job, complete_job, fail_job, get_redis
+
+log = logging.getLogger(__name__)
+WORKER_ID     = os.environ.get("WORKER_ID", "w1")
+SHUTDOWN_FLAG = False
+GLOBAL_DL_SEM = asyncio.Semaphore(3)
+
+def _handle_signal(sig, frame):
+    global SHUTDOWN_FLAG
+    log.info(f"[Worker {WORKER_ID}] Shutdown signal received...")
+    SHUTDOWN_FLAG = True
+
+async def run_worker():
+    from scrapper import AnimePaheScraper
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT,  _handle_signal)
+
+    log.info(f"[Worker {WORKER_ID}] Starting...")
+    scraper = AnimePaheScraper()
+    await scraper.start()
+
+    async def safe_download(*args):
+        async with GLOBAL_DL_SEM:
+            return await scraper.download_stream(*args)
+
+    try:
+        while not SHUTDOWN_FLAG:
+            job = pop_job(timeout=5)
+            if not job: continue
+
+            anime, ep_num, url = job["anime"], job["ep_num"], job["url"]
+
+            # ── Handle AniList-triggered episode search ────────────────────
+            if url.startswith("SEARCH:"):
+                log.info(f"[Worker {WORKER_ID}] AniList-triggered: searching {anime} EP{ep_num}")
+                episodes = await scraper.search_and_get_episodes(anime)
+                if not episodes:
+                    fail_job(job, "Search returned no results")
+                    continue
+                ep_data = next((e for e in episodes if int(e["ep_num"]) == ep_num), None)
+                if not ep_data:
+                    fail_job(job, f"EP{ep_num} not found on AnimePahe yet")
+                    await asyncio.sleep(1800)
+                    push_job(job["anime"], ep_num, url, job["anilist_id"], job.get("season", 1))
+                    continue
+                url = ep_data["url"]
+                job["url"] = url 
+
+            log.info(f"[Worker {WORKER_ID}] Intercepting: {anime} EP{ep_num}")
+            
+            try:
+                streams = await scraper.intercept_video_stream(url)
+                if not streams:
+                    fail_job(job, "No streams intercepted")
+                    continue
+
+                log.info(f"[Worker {WORKER_ID}] Found {len(streams)} qualities.")
+
+                tasks = []
+                qualities_ordered = list(streams.keys())
+                for q in qualities_ordered:
+                    tasks.append(safe_download(streams[q], q, anime, ep_num))
+
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+
+                total_mb = 0
+                successful_uploads = 0
+                last_successful_file = None
+
+                for q, res in zip(qualities_ordered, results):
+                    if isinstance(res, Exception) or not res or not os.path.exists(res):
+                        log.error(f"[Worker {WORKER_ID}] Failed to download {q}")
+                        continue
+                    
+                    size_mb = os.path.getsize(res) / 1024 / 1024
+                    total_mb += size_mb
+                    successful_uploads += 1
+                    last_successful_file = res
+                    
+                    await _notify_bot(job, res, q, len(streams))
+
+                if successful_uploads > 0:
+                    complete_job(job, file_path=last_successful_file, size_mb=total_mb, speed_mbps=0.0)
+                else:
+                    fail_job(job, "All resolution downloads failed")
+
+            except Exception as e:
+                log.error(f"[Worker {WORKER_ID}] Job error: {e}")
+                fail_job(job, str(e))
+    finally:
+        await scraper.stop()
+        log.info(f"[Worker {WORKER_ID}] Stopped cleanly.")
+
+async def _notify_bot(job: dict, file_path: str, quality: str, total_expected: int):
+    r = get_redis()
+    payload = {
+        **job, 
+        "file_path": file_path, 
+        "quality": quality, 
+        "total_expected": total_expected
+    }
+    r.lpush("anilist:uploads:pending", json.dumps(payload))
+    log.info(f"[Worker {WORKER_ID}] Upload queued: {job['anime']} EP{job['ep_num']} [{quality}]")
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format=f"[%(asctime)s] [Worker {WORKER_ID}] %(levelname)s — %(message)s", datefmt="%H:%M:%S")
+    asyncio.run(run_worker())
+
+
+===== FILE: pipeline/job_queue.py =====
+import json
+import redis
+
+_redis_client = None
+
+def get_redis():
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
+    return _redis_client
+
+def push_job(anime_title: str, ep_num: int, m3u8_url: str, anilist_id: int, season: int = 1, offset: int = 0):
+    job = {
+        "anime": anime_title, "ep_num": ep_num, "url": m3u8_url,
+        "anilist_id": anilist_id, "season": season, "offset": offset, "status": "pending"
+    }
+    get_redis().lpush("anilist:jobs:pending", json.dumps(job))
+
+def pop_job(timeout: int = 5) -> dict:
+    raw = get_redis().brpop("anilist:jobs:pending", timeout=timeout)
+    return json.loads(raw[1]) if raw else None
+
+def complete_job(job: dict, file_path: str, size_mb: float, speed_mbps: float):
+    job.update({"status": "completed", "file_path": file_path, "size_mb": size_mb})
+    get_redis().lpush("anilist:jobs:completed", json.dumps(job))
+
+def fail_job(job: dict, reason: str):
+    job.update({"status": "failed", "error": reason})
+    get_redis().lpush("anilist:jobs:failed", json.dumps(job))
+
+
+===== FILE: pipeline/uploader.py =====
+import asyncio
+import os
+import json
+import logging
+from PIL import Image
+from pyrogram.enums import ParseMode
+from pyrogram.errors import FloodWait
+from helper_func import encode
+from ui_templates import type_a
+from database.database import ledger_episode_exists, ledger_get_channel, ledger_add_episode
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pipeline.job_queue import get_redis
+from config import DB_CHANNELS, PUBLIC_BOT_USERNAME
+import random
+try:
+    from graphics import fetch_anime_by_title, create_thumbnail, download_image
+except ImportError:
+    from image import fetch_anime_by_title, create_thumbnail
+
+log = logging.getLogger("Uploader")
+
+async def upload_loop(bot):
+    log.info("☁️ [Uploader] Strict Sequential Engine Online (X-Ray Active)...")
+    r = get_redis()
+    while True:
+        try:
+            raw = r.rpop("anilist:uploads:pending")
+            if not raw:
+                await asyncio.sleep(2)
+                continue
+            job = json.loads(raw)
+            await _process_upload(bot, job, r)
+        except Exception as e:
+            log.error(f"[Uploader] Critical Loop Error: {e}")
+            await asyncio.sleep(5)
+
+async def _process_upload(bot, job: dict, r):
+    anime, ep_num, quality = job["anime"], job["ep_num"], job["quality"]
+    file_path, total_expected = job["file_path"], job["total_expected"]
+    anilist_id, season = job.get("anilist_id", 0), job.get("season", 1)
+
+    if ledger_episode_exists(anilist_id, season, ep_num):
+        if os.path.exists(file_path): os.remove(file_path)
+        return
+
+    if not os.path.exists(file_path):
+        log.warning(f"[Uploader] File missing, dropping ghost job: {file_path}")
+        return
+
+    log.info(f"[Uploader] ☁️ Uploading: {anime} EP{ep_num} [{quality}]")
+    
+    thumb_path = None
+    mkv_thumb_path = None
+    
+    try:
+        cache_key = f"anilist:cache:anilist:{anilist_id}"
+        cached_info = r.get(cache_key)
+        anime_info = json.loads(cached_info) if cached_info else await fetch_anime_by_title(anime)
+        if anime_info and not cached_info:
+            r.set(cache_key, json.dumps(anime_info), ex=86400)
+            
+        if anime_info:
+            base_thumb = await create_thumbnail(anime_info['poster_url'], anime_info['title'], anime_info['genres'], anime_info['synopsis'], anime_info['episodes'], season=season)
+            if base_thumb and os.path.exists(base_thumb):
+                os.makedirs("./downloads/thumbnails", exist_ok=True)
+                unique_thumb = f"./downloads/thumbnails/thumb_{anilist_id}_s{season}_e{ep_num}.jpg"
+                os.rename(base_thumb, unique_thumb)
+                thumb_path = unique_thumb
+
+        raw_poster_path = f"./downloads/anilist_posters/{anilist_id}.jpg"
+        
+        # 🛡️ Proactive Download: Fetch poster if it was wiped from the server
+        if not os.path.exists(raw_poster_path) and anime_info and anime_info.get('poster_url'):
+            os.makedirs("./downloads/anilist_posters", exist_ok=True)
+            await download_image(anime_info['poster_url'], raw_poster_path)
+
+        if os.path.exists(raw_poster_path):
+            try:
+                mkv_thumb_path = f"./downloads/anilist_posters/thumb_{anilist_id}.jpg"
+                with Image.open(raw_poster_path) as img:
+                    img = img.convert("RGB") # Prevents RGBA/PNG crashes!
+                    img.thumbnail((320, 320))
+                    img.save(mkv_thumb_path, "JPEG", quality=85)
+            except Exception as e:
+                log.warning(f"[Uploader] MKV Thumb generation failed: {e}")
+                mkv_thumb_path = None
+
+        safe = anime.replace(":", "").replace("/", "")
+        filename = f"{safe} S{season:02d} - {ep_num:02d} [{quality}] [Sub].mkv"
+        size_mb = os.path.getsize(file_path) / 1024 / 1024
+
+        # 🛡️ THE DB SWARM ROUTER
+        chosen_db_vault = random.choice(DB_CHANNELS) if DB_CHANNELS else bot.db_channel.id
+
+        retry_count = 0
+        while retry_count < 3:
+            try:
+                post = await bot.send_document(
+                    chat_id=chosen_db_vault, document=file_path, file_name=filename,
+                    caption=filename, thumb=mkv_thumb_path, disable_notification=True, parse_mode=ParseMode.HTML,
+                )
+                break
+            except FloodWait as e:
+                log.warning(f"⏳ [Uploader] Telegram FloodWait: Sleeping for {e.value}s")
+                await asyncio.sleep(e.value + 2)
+                retry_count += 1
+        
+        if retry_count >= 3:
+            raise Exception("Max FloodWait retries exceeded.")
+
+        converted_id = post.id * abs(chosen_db_vault)
+        link = f"https://t.me/{PUBLIC_BOT_USERNAME}?start={await encode(f'get-{converted_id}')}"
+        
+        agg_key = f"anilist:agg:{anilist_id}:{season}:{ep_num}"
+        upload_data = {"quality": quality, "link": link, "size_mb": round(size_mb, 2)}
+        
+        r.hset(agg_key, quality, json.dumps(upload_data))
+        r.expire(agg_key, 7200)
+
+        await _check_and_post(bot, job, agg_key, anilist_id, season, ep_num, total_expected, thumb_path, r)
+
+        if os.path.exists(file_path): os.remove(file_path)
+        
+    except Exception as e:
+        log.error(f"[Uploader] ❌ Upload failed for {filename}: {e}")
+        r.lpush("anilist:uploads:pending", json.dumps(job))
+    finally:
+        if mkv_thumb_path and os.path.exists(mkv_thumb_path): os.remove(mkv_thumb_path)
+
+async def _check_and_post(bot, job: dict, agg_key: str, anilist_id: int, season: int, ep_num, total_expected: int, thumb_path: str, r):
+    uploaded_raw = r.hgetall(agg_key)
+    current_count = len(uploaded_raw)
+    
+    log.info(f"📊 [Aggregator] {job['anime']} EP{ep_num} -> {current_count}/{total_expected} parts uploaded.")
+    
+    if current_count < total_expected: return
+        
+    ledger = ledger_get_channel(anilist_id)
+    if not ledger: return
+    channel_id = ledger["channel_id"]
+    await bot.seed_peer(channel_id)
+
+    log.info(f"🚪 [Waiting Room] {job['anime']} EP{ep_num} is fully assembled! Entering the queue...")
+
+    uploaded = {q.decode('utf-8') if isinstance(q, bytes) else str(q): json.loads(v) for q, v in uploaded_raw.items()}
+    sorted_quals = sorted(uploaded.keys(), key=lambda x: int(x.replace('p', '')), reverse=True)
+    
+    caption = type_a(title=job["anime"], status="RELEASING", season=season, episode=ep_num, audio="Japanese [Eng-Sub]", qualities=sorted_quals)
+    raw_buttons = [{"text": f"{q} ↗️", "url": uploaded[q]["link"]} for q in sorted_quals]
+    
+    room_key = f"anilist:waiting_room:{anilist_id}:{season}"
+    aesthetic_data = {"caption": caption, "buttons": raw_buttons, "thumb_path": thumb_path}
+    
+    r.hset(room_key, str(ep_num), json.dumps(aesthetic_data))
+    r.delete(agg_key)
+    
+    next_ep_key = f"anilist:next_ep:{anilist_id}:{season}"
+    if not r.exists(next_ep_key):
+        start_ep = job.get('offset', 0) + 1
+        while ledger_episode_exists(anilist_id, season, start_ep):
+            start_ep += 1
+        r.set(next_ep_key, start_ep)
+
+    last_posted_ep = None
+
+    while True:
+        expected_ep = int(r.get(next_ep_key))
+        if r.hexists(room_key, str(expected_ep)):
+            log.info(f"🚀 [Telegram] Attempting to post S{season} EP{expected_ep}...")
+            ep_raw = r.hget(room_key, str(expected_ep))
+            data = json.loads(ep_raw)
+            markup_post = InlineKeyboardMarkup([[InlineKeyboardButton(b["text"], url=b["url"]) for b in data["buttons"]]])
+            thumb_post = data.get("thumb_path")
+            
+            try:
+                if thumb_post and os.path.exists(thumb_post):
+                    await bot.send_photo(chat_id=channel_id, photo=thumb_post, caption=data["caption"], reply_markup=markup_post, parse_mode=ParseMode.HTML)
+                else:
+                    await bot.send_message(chat_id=channel_id, text=data["caption"], reply_markup=markup_post, parse_mode=ParseMode.HTML)
+                
+                ledger_add_episode(anilist_id, season, expected_ep, 0, 0)
+                r.hdel(room_key, str(expected_ep))
+                if thumb_post and os.path.exists(thumb_post): os.remove(thumb_post)
+                
+                last_posted_ep = expected_ep 
+                r.incr(next_ep_key)
+                
+                log.info(f"✅ [Uploader] Successfully posted S{season} EP{expected_ep}!")
+                await asyncio.sleep(2) 
+            except FloodWait as e:
+                log.warning(f"⏳ [Uploader] FloodWait during channel post. Sleeping for {e.value}s")
+                await asyncio.sleep(e.value + 2)
+            except Exception as e:
+                log.error(f"[Uploader] Post failed for EP{expected_ep}: {e}")
+                r.hdel(room_key, str(expected_ep))
+                r.incr(next_ep_key)
+        else:
+            log.info(f"🛑 [Waiting Room] Sequence paused. Waiting for EP{expected_ep} to finish downloading/uploading.")
+            break
+
+    if last_posted_ep is not None:
+        try:
+            new_title = f"{job['anime']} | Season {season} | Episode {last_posted_ep}"
+            await bot.set_chat_title(chat_id=channel_id, title=new_title[:128])
+            log.info(f"🏷️ [Uploader] Channel title updated to Episode {last_posted_ep}")
+        except Exception as e:
+            pass
+
+
+===== FILE: pipeline/manager.py =====
+import os
+import sys
+import time
+import signal
+import logging
+import subprocess
+
+log = logging.getLogger("Manager")
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+WORKER_SCRIPT = os.path.join(PROJECT_ROOT, "pipeline", "worker.py")
+VENV_PYTHON = sys.executable
+
+_workers = {}
+
+def _spawn_worker(wid: str):
+    env = os.environ.copy()
+    env["WORKER_ID"] = wid
+    env["PYTHONPATH"] = PROJECT_ROOT
+    proc = subprocess.Popen([VENV_PYTHON, WORKER_SCRIPT], env=env, cwd=PROJECT_ROOT)
+    _workers[wid] = proc
+    log.info(f"[Manager] Worker {wid} spawned (PID {proc.pid})")
+
+def start_manager(worker_count: int = 2):
+    log.info("[Manager] Sweeping Ghost Files...")
+    try:
+        import glob
+        for ext in ["*.mkv", "*.ts", "*.mp4"]:
+            for f in glob.glob(os.path.join(PROJECT_ROOT, "downloads", ext)):
+                os.remove(f)
+            for f in glob.glob(os.path.join(PROJECT_ROOT, "downloads", "temp_ts", ext)):
+                os.remove(f)
+    except Exception as e: log.warning(f"[Manager] Sweep failed: {e}")
+    
+    for i in range(worker_count):
+        _spawn_worker(f"w{i+1}")
+    try:
+        while True:
+            for wid, proc in list(_workers.items()):
+                if proc.poll() is not None:
+                    log.warning(f"[Manager] Worker {wid} died. Restarting...")
+                    _spawn_worker(wid)
+            time.sleep(5)
+    except KeyboardInterrupt:
+        for wid, proc in _workers.items():
+            proc.send_signal(signal.SIGTERM)
+        log.info("[Manager] Shutting down workers.")
+
+if __name__ == "__main__":
+    start_manager(int(os.environ.get("TG_BOT_WORKERS", 2)))
+
+

@@ -1,0 +1,773 @@
+===== FILE: plugins/anilist_scheduler.py =====
+import asyncio
+import logging
+import time
+import aiohttp
+from database.database import ledger_episode_exists, ledger_get_channel
+from pipeline.job_queue import push_job, get_redis
+
+log = logging.getLogger("AiringWatcher")
+ANILIST_URL = "https://graphql.anilist.co"
+
+SCHEDULE_QUERY = """query ($page: Int, $from: Int, $to: Int) { Page(page: $page, perPage: 50) { pageInfo { hasNextPage } airingSchedules(airingAt_greater: $from, airingAt_lesser: $to, sort: TIME) { airingAt episode media { id title { english romaji } status episodes } } } }"""
+TRACKED_AIRING_QUERY = """query ($ids: [Int]) { Page(page: 1, perPage: 50) { media(id_in: $ids, status: RELEASING, type: ANIME) { id title { english romaji } nextAiringEpisode { airingAt episode } } } }"""
+
+async def _fetch_schedule(window_hours=48):
+    now = int(time.time())
+    future = now + (window_hours * 3600)
+    results = []
+    page = 1
+    async with aiohttp.ClientSession() as session:
+        while True:
+            try:
+                async with session.post(ANILIST_URL, json={"query": SCHEDULE_QUERY, "variables": {"page": page, "from": now, "to": future}}, timeout=15) as resp:
+                    if resp.status != 200: break
+                    data = await resp.json()
+                page_data = data.get("data", {}).get("Page", {})
+                schedules = page_data.get("airingSchedules", [])
+                for s in schedules:
+                    media = s.get("media", {})
+                    if not media: continue
+                    results.append({"anilist_id": media["id"], "title": media["title"].get("english") or media["title"].get("romaji"), "episode": s["episode"], "airing_at": s["airingAt"], "status": media.get("status")})
+                if not page_data.get("pageInfo", {}).get("hasNextPage"): break
+                page += 1
+                await asyncio.sleep(0.5)
+            except Exception:
+                break
+    return results
+
+async def _fetch_next_episodes_for_tracked():
+    from database.database import SQLITE_PATH
+    import sqlite3
+    con = sqlite3.connect(SQLITE_PATH)
+    cur = con.cursor()
+    cur.execute("SELECT anilist_id, title FROM anime_channels")
+    tracked = [{"anilist_id": row[0], "title": row[1]} for row in cur.fetchall()]
+    con.close()
+    if not tracked: return []
+    ids = [t["anilist_id"] for t in tracked]
+    results = []
+    async with aiohttp.ClientSession() as session:
+        for i in range(0, len(ids), 50):
+            batch = ids[i:i+50]
+            try:
+                async with session.post(ANILIST_URL, json={"query": TRACKED_AIRING_QUERY, "variables": {"ids": batch}}, timeout=15) as resp:
+                    if resp.status != 200: continue
+                    data = await resp.json()
+                medias = data.get("data", {}).get("Page", {}).get("media", [])
+                for m in medias:
+                    nae = m.get("nextAiringEpisode")
+                    if not nae: continue
+                    if nae["airingAt"] <= int(time.time()):
+                        results.append({"anilist_id": m["id"], "title": m["title"].get("english") or m["title"].get("romaji"), "episode": nae["episode"], "airing_at": nae["airingAt"]})
+            except Exception: pass
+            await asyncio.sleep(0.5)
+    return results
+
+async def process_aired_episodes(r):
+    upcoming = await _fetch_schedule(window_hours=2)
+    tracked_new = await _fetch_next_episodes_for_tracked()
+    all_candidates = upcoming + tracked_new
+    now = int(time.time())
+    queued = 0
+
+    for item in all_candidates:
+        anilist_id, title, episode, airing_at = item["anilist_id"], item["title"], item["episode"], item["airing_at"]
+        if airing_at > now or ledger_episode_exists(anilist_id, 1, episode): continue
+        
+        ledger = ledger_get_channel(anilist_id)
+        if not ledger:
+            pending = [v.decode() if isinstance(v, bytes) else str(v) for v in r.lrange("anilist:autosync:pending", 0, -1)]
+            if str(anilist_id) not in pending:
+                r.lpush("anilist:autosync:pending", str(anilist_id))
+                log.info(f"[AiringWatcher] New anime queued for channel creation: {title}")
+            continue
+
+        job_key = f"anilist:airing:queued:{anilist_id}:{episode}"
+        if r.exists(job_key): continue
+        
+        # WE SEND A SEARCH COMMAND TO THE WORKER INSTEAD OF A DIRECT M3U8 URL
+        push_job(anime_title=title, ep_num=episode, m3u8_url=f"SEARCH:{title}", anilist_id=anilist_id, season=1)
+        r.setex(job_key, 86400, "1")
+        log.info(f"🆕 [AiringWatcher] Queued new episode: {title} EP{episode}")
+        queued += 1
+
+    if queued: log.info(f"✅ [AiringWatcher] {queued} new episode(s) queued.")
+
+async def airing_watcher_loop():
+    log.info("📡 [AiringWatcher] AniList Episode Radar Online (checks every 15 min)")
+    r = get_redis()
+    while True:
+        try: await process_aired_episodes(r)
+        except Exception as e: log.error(f"[AiringWatcher] Loop error: {e}")
+        await asyncio.sleep(900)
+
+
+===== FILE: plugins/cbb.py =====
+#(©)Codexbotz
+
+from pyrogram import __version__
+from bot import Bot
+from config import OWNER_ID
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+
+@Bot.on_callback_query()
+async def cb_handler(client: Bot, query: CallbackQuery):
+    data = query.data
+    if data == "about":
+        await query.message.edit_text(
+            text = f"<b>○ Creator : <a href='tg://user?id={OWNER_ID}'>This Person</a>\n○ Language : <code>Python3</code>\n○ Library : <a href='https://docs.pyrogram.org/'>Pyrogram asyncio {__version__}</a>\n○ Source Code : <a href='https://github.com/CodeXBotz/File-Sharing-Bot'>Click here</a>\n○ Channel : @CodeXBotz\n○ Support Group : @CodeXBotzSupport</b>",
+            disable_web_page_preview = True,
+            reply_markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔒 Close", callback_data = "close")
+                    ]
+                ]
+            )
+        )
+    elif data == "close":
+        await query.message.delete()
+        try:
+            await query.message.reply_to_message.delete()
+        except:
+            pass
+
+===== FILE: plugins/web_server.py =====
+from aiohttp import web
+
+async def web_server():
+    web_app = web.Application(client_max_size=30000000)
+    
+    async def hello(request):
+        return web.Response(text="AniList Omni-Scraper is Online.")
+        
+    web_app.add_routes([web.get('/', hello)])
+    return web_app
+
+
+===== FILE: plugins/start.py =====
+#(©)Zyric Network
+
+import asyncio
+from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.errors import FloodWait
+
+from bot import Bot
+from config import ADMINS, START_MSG, START_PIC, FORCE_MSG, PROTECT_CONTENT, JOIN_REQUEST_ENABLE
+from helper_func import subscribed, decode, get_messages
+from database.database import add_user, present_user
+from ui_templates import type_b_warning, type_b_deleted
+from config import AUTO_DELETE_SECONDS
+
+@Bot.on_message(filters.command("start") & filters.private & subscribed)
+async def start_command(client: Bot, message: Message):
+    uid = message.from_user.id
+    if not await present_user(uid):
+        await add_user(uid)
+
+    text = message.text
+    if len(text) > 7:
+        # ── Deep-link: deliver files ──────────────────────────────────
+        try:
+            base64_string = text.split(" ", 1)[1]
+        except IndexError:
+            return
+
+        string   = await decode(base64_string)
+        argument = string.split("-")
+
+        if len(argument) == 3:
+            try:
+                start = int(int(argument[1]) / abs(client.db_channel.id))
+                end   = int(int(argument[2]) / abs(client.db_channel.id))
+            except Exception:
+                return
+            ids = range(start, end + 1) if start <= end else range(start, end - 1, -1)
+        elif len(argument) == 2:
+            try:
+                ids = [int(int(argument[1]) / abs(client.db_channel.id))]
+            except Exception:
+                return
+        else:
+            return
+
+        wait_msg = await message.reply("Wait A Sec..")
+        try:
+            messages = await get_messages(client, list(ids))
+        except Exception:
+            await message.reply("Something went wrong..!")
+            return
+        await wait_msg.delete()
+
+        # ── Send each file + its own warning immediately after ────────
+        file_warning_pairs = []   # (file_msg, warning_msg)
+
+        for msg in messages:
+            caption = msg.caption.html if msg.caption else ""
+
+            try:
+                file_msg = await msg.copy(
+                    chat_id=uid,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=None,
+                    protect_content=PROTECT_CONTENT
+                )
+            except FloodWait as e:
+                await asyncio.sleep(e.value)
+                file_msg = await msg.copy(
+                    chat_id=uid,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=None,
+                    protect_content=PROTECT_CONTENT
+                )
+            except Exception:
+                continue
+
+            # Send blockquote warning immediately after file
+            warn_msg = await client.send_message(
+                chat_id=uid,
+                text=type_b_warning(),
+                parse_mode=ParseMode.MARKDOWN
+            )
+            file_warning_pairs.append((file_msg, warn_msg))
+            await asyncio.sleep(0.5)
+
+        # ── Schedule deletion for all pairs ───────────────────────────
+        if file_warning_pairs:
+            asyncio.create_task(
+                _auto_delete(client, uid, file_warning_pairs)
+            )
+        return
+
+    # ── Normal /start ─────────────────────────────────────────────────
+    reply_markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("😊 About Me", callback_data="about"),
+        InlineKeyboardButton("🔒 Close",    callback_data="close")
+    ]])
+    fmt = dict(
+        first    = message.from_user.first_name,
+        last     = message.from_user.last_name,
+        username = None if not message.from_user.username else "@" + message.from_user.username,
+        mention  = message.from_user.mention,
+        id       = message.from_user.id,
+    )
+    if START_PIC:
+        await message.reply_photo(
+            photo=START_PIC,
+            caption=START_MSG.format(**fmt),
+            reply_markup=reply_markup,
+            quote=True
+        )
+    else:
+        await message.reply_text(
+            text=START_MSG.format(**fmt),
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+            quote=True
+        )
+
+async def _auto_delete(client: Bot, chat_id: int, pairs: list):
+    """
+    Non-blocking: waits 600 seconds then deletes every file+warning pair
+    and sends the ghosting message in place of each.
+    """
+    await asyncio.sleep(AUTO_DELETE_SECONDS)
+    for file_msg, warn_msg in pairs:
+        try:
+            await client.delete_messages(chat_id=chat_id,
+                                          message_ids=[file_msg.id, warn_msg.id])
+        except Exception:
+            pass
+        try:
+            await client.send_message(chat_id=chat_id, text=type_b_deleted())
+        except Exception:
+            pass
+        await asyncio.sleep(0.3)
+
+@Bot.on_message(filters.command("start") & filters.private)
+async def not_joined(client: Bot, message: Message):
+    
+    # SAFELY CHECK FSUB CHANNELS
+    if not client.fsub_channels:
+        return await message.reply("No force-sub channels configured.")
+        
+    fsub_id = client.fsub_channels[0]["id"]
+    
+    if JOIN_REQUEST_ENABLE:
+        invite = await client.create_chat_invite_link(
+            chat_id=fsub_id,
+            creates_join_request=True
+        )
+        btn_url = invite.invite_link
+    else:
+        btn_url = client.invitelink if hasattr(client, "invitelink") else "#"
+
+    buttons = []
+    for ch in client.fsub_channels:
+        buttons.append([InlineKeyboardButton(f"Join {ch['title']} 📢", url=ch["invite_link"])])
+
+    try:
+        buttons.append([InlineKeyboardButton(
+            "Try Again 🔄",
+            url=f"https://t.me/{client.username}?start={message.command[1]}"
+        )])
+    except IndexError:
+        pass
+
+    fmt = dict(
+        first=message.from_user.first_name,
+        last=message.from_user.last_name,
+        username=None if not message.from_user.username else "@" + message.from_user.username,
+        mention=message.from_user.mention,
+        id=message.from_user.id,
+    )
+
+    if START_PIC:
+        await message.reply_photo(
+            photo=START_PIC,
+            caption=FORCE_MSG.format(**fmt),
+            reply_markup=InlineKeyboardMarkup(buttons),
+            quote=True
+        )
+    else:
+        await message.reply(
+            text=FORCE_MSG.format(**fmt),
+            reply_markup=InlineKeyboardMarkup(buttons),
+            quote=True,
+            disable_web_page_preview=True
+        )
+
+
+===== FILE: plugins/autopilot.py =====
+import asyncio
+import logging
+import aiohttp
+from database.database import ledger_get_channel
+from pipeline.job_queue import get_redis
+
+log = logging.getLogger("Autopilot")
+
+# THE ABSOLUTE BANLIST (One Piece, Detective Conan, Crayon Shin-chan)
+BANNED_FRANCHISES = [21, 235, 966]
+
+async def get_franchise_chain(session, anilist_id: int) -> list[int]:
+    chain = [anilist_id]
+    current_id = anilist_id
+    query = '''
+    query ($id: Int) {
+      Media(id: $id, type: ANIME) {
+        relations {
+          edges { relationType node { id type format } }
+        }
+      }
+    }
+    '''
+    while True:
+        try:
+            async with session.post('https://graphql.anilist.co', json={'query': query, 'variables': {'id': current_id}}, timeout=10) as resp:
+                data = await resp.json()
+                relations = data.get('data', {}).get('Media', {}).get('relations', {}).get('edges', [])
+            prequel_id = None
+            for edge in relations:
+                if edge['relationType'] in ['PREQUEL', 'PARENT'] and edge['node']['type'] == 'ANIME':
+                    prequel_id = edge['node']['id']
+                    break
+            if prequel_id and prequel_id not in chain:
+                chain.insert(0, prequel_id)
+                current_id = prequel_id
+            else:
+                break
+        except Exception:
+            break
+    return chain
+
+async def check_trending_airing():
+    log.info("📡 [Radar] Pinging AniList for Top Trending & Airing Anime...")
+    query = '''
+    query {
+      Page(page: 1, perPage: 20) {
+        media(status: RELEASING, type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC]) {
+          id title { english romaji } episodes
+        }
+      }
+    }
+    '''
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.post('https://graphql.anilist.co', json={'query': query}, timeout=15) as resp:
+                data = await resp.json()
+        except Exception as e:
+            log.error(f"❌ [Radar] AniList API timeout: {e}")
+            return
+
+    if not data or 'data' not in data: return
+    trending_anime = data['data']['Page']['media']
+    r = get_redis()
+    targets_queued = 0
+
+    for anime in trending_anime:
+        anilist_id = anime['id']
+        title = anime['title']['english'] or anime['title']['romaji']
+        episodes = anime.get('episodes') or 0
+
+        if episodes > 200 or anilist_id in BANNED_FRANCHISES:
+            log.warning(f"⚠️ [Radar] Skipping '{title}': Exceeds the 200-episode hard limit.")
+            continue
+
+        if ledger_get_channel(anilist_id): continue
+
+        pending_list = [v.decode('utf-8') if isinstance(v, bytes) else str(v) for v in r.lrange("anilist:autosync:pending", 0, -1)]
+        if str(anilist_id) in pending_list: continue
+
+        log.info(f"🚨 [Radar] Target Acquired: {title}. Tracing franchise lineage...")
+        franchise_chain = await get_franchise_chain(session, anilist_id)
+
+        if len(franchise_chain) > 1:
+            log.info(f"🔗 [Radar] Franchise detected! Order of operations: {franchise_chain}")
+
+        for f_id in franchise_chain:
+            # 🛡️ THE BACKDOOR PLUG 🛡️
+            if f_id in BANNED_FRANCHISES:
+                log.warning(f"🚫 [Radar] Blocked banned root franchise ID: {f_id} from entering queue.")
+                continue
+
+            if not ledger_get_channel(f_id) and str(f_id) not in pending_list:
+                r.lpush("anilist:autosync:pending", str(f_id))
+                pending_list.append(str(f_id))
+                targets_queued += 1
+
+    log.info(f"🏁 [Radar] Scan complete. Sent {targets_queued} anime to Phantom Foreman in chronological order.")
+
+async def radar_loop():
+    log.info("🚀 Proactive AniList Engine (Franchise-Aware) Online.")
+    while True:
+        await check_trending_airing()
+        log.info("💤 [Radar] Going dark for 60 minutes...")
+        await asyncio.sleep(3600)
+
+
+===== FILE: plugins/autosync.py =====
+import asyncio
+import logging
+from pipeline.job_queue import get_redis
+from userbot.factory import AutoFactory
+
+log = logging.getLogger("Foreman")
+
+async def dummy_status(text: str):
+    pass
+
+async def autosync_loop(bot):
+    log.info("[AutoSync] Phantom Foreman listening for autopilot targets...")
+    r = get_redis()
+    
+    # Initialize and start the Userbot Engine once
+    factory = AutoFactory(bot)
+    await factory.start_userbot()
+    
+    while True:
+        try:
+            # ── 1. The Pipeline Lock ──────────────────────────────────
+            pending_jobs = r.llen("anilist:jobs:pending")
+            pending_uploads = r.llen("anilist:uploads:pending")
+            
+            if pending_jobs > 0 or pending_uploads > 0:
+                await asyncio.sleep(10)
+                continue
+
+            # ── 2. The Conveyor Belt ──────────────────────────────────
+            raw_target = r.rpop("anilist:autosync:pending")
+            if not raw_target:
+                await asyncio.sleep(5)
+                continue
+
+            target_id = int(raw_target)
+            log.info(f"[AutoSync] 🎯 Target acquired! ID: {target_id}")
+            log.info("[AutoSync] 🚧 LOCKING PIPELINE: Processing ONE anime entirely before moving on.")
+            
+            # ── 3. Execute Factory ────────────────────────────────────
+            await factory.sync_anime(target_id, 1, "Japanese [Eng-Sub]", dummy_status)
+            
+            # Give the workers 10 seconds to pick up the jobs
+            await asyncio.sleep(10) 
+
+        except Exception as e:
+            log.error(f"[AutoSync] Loop Error: {e}")
+            await asyncio.sleep(5)
+
+
+===== FILE: plugins/admin_tools.py =====
+import sqlite3
+from pyrogram import Client, filters
+from pyrogram.types import Message
+from config import ADMINS
+from database.database import SQLITE_PATH
+from pipeline.job_queue import get_redis
+
+@Client.on_message(filters.command("reset") & filters.user(ADMINS))
+async def reset_anime_cmd(client, message: Message):
+    try:
+        anilist_id = int(message.command[1])
+    except (IndexError, ValueError):
+        return await message.reply("⚠️ **Usage:** `/reset [AniList ID]`\nExample: `/reset 12345`")
+
+    msg = await message.reply("🧹 Wiping legacy data...")
+
+    # 1. Erase the split channel and episode history from the Ledger
+    con = sqlite3.connect(SQLITE_PATH)
+    cur = con.cursor()
+    cur.execute("DELETE FROM anime_channels WHERE anilist_id=?", (anilist_id,))
+    cur.execute("DELETE FROM synced_episodes WHERE anilist_id=?", (anilist_id,))
+    con.commit()
+    con.close()
+
+    # 2. Shove it back into the Phantom Foreman's queue
+    r = get_redis()
+    r.lpush("anilist:autosync:pending", str(anilist_id))
+
+    await msg.edit(
+        f"✅ **AniList ID {anilist_id} successfully wiped and re-queued!**\n\n"
+        f"The Swarm is now rebuilding it and will properly merge it into the Root Season's channel.\n"
+        f"🗑️ *You can now safely open your Telegram app and manually delete the old, separated channel.*"
+    )
+
+
+===== FILE: plugins/hype_rotator.py =====
+import asyncio
+import logging
+import re
+import aiohttp
+from pyrogram.raw import functions
+from pyrogram.errors import FloodWait, UsernameInvalid, UsernameOccupied
+from userbot.fleet import get_fleet
+
+log = logging.getLogger("HypeRotator")
+ANILIST_URL = "https://graphql.anilist.co"
+
+def generate_username(title: str, anilist_id: int) -> str:
+    safe_title = re.sub(r'[^a-zA-Z0-9]', '', title.lower())[:15]
+    return f"{safe_title}_{anilist_id}_zyric"
+
+async def get_trending_and_releasing() -> list[int]:
+    query = '''query { Page(page: 1, perPage: 50) { media(status: RELEASING, type: ANIME, sort: [TRENDING_DESC, POPULARITY_DESC]) { id } } }'''
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.post(ANILIST_URL, json={"query": query}, timeout=15) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+                if not data: return []
+                return [m['id'] for m in data.get('data', {}).get('Page', {}).get('media', [])]
+        except Exception as e:
+            log.error(f"[Rotator] AniList fetch failed: {e}")
+            return []
+
+async def rotate_channels():
+    log.info("🌪️ [Rotator] Evaluating channel hype and adjusting public usernames...")
+    hot_anime_ids = await get_trending_and_releasing()
+    fleet = await get_fleet()
+    
+    import sqlite3
+    from database.database import SQLITE_PATH
+    con = sqlite3.connect(SQLITE_PATH)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    cur.execute("SELECT * FROM anime_channels WHERE bot_id != ''")
+    all_channels = cur.fetchall()
+    con.close()
+
+    bot_groups = {}
+    for ch in all_channels:
+        bot_groups.setdefault(ch["bot_id"], []).append(dict(ch))
+
+    for bot_name, channels in bot_groups.items():
+        userbot = next((c for c in fleet.clients if c.name == bot_name), None)
+        if not userbot: continue
+
+        for ch in channels:
+            ch["rank"] = 0 if ch["anilist_id"] in hot_anime_ids else 1
+        
+        channels.sort(key=lambda x: x["rank"])
+        top_10 = channels[:10]
+        downgraded = channels[10:]
+
+        for ch in downgraded:
+            try:
+                peer = await userbot.resolve_peer(ch["channel_id"])
+                await userbot.invoke(functions.channels.UpdateUsername(channel=peer, username=""))
+                log.info(f"🔻 [Rotator] Downgraded to Private: {ch['title']}")
+                await asyncio.sleep(2)
+            except Exception: pass
+
+        for ch in top_10:
+            if ch["rank"] != 0: continue
+            target_username = generate_username(ch["title"], ch["anilist_id"])
+            try:
+                peer = await userbot.resolve_peer(ch["channel_id"])
+                await userbot.invoke(functions.channels.UpdateUsername(channel=peer, username=target_username))
+                log.info(f"🌟 [Rotator] Upgraded to Public: @{target_username}")
+                await asyncio.sleep(5)
+            except FloodWait as e:
+                log.warning(f"⏳ [Rotator] FloodWait: {e.value}s. Skipping further changes for {bot_name}.")
+                break
+            except Exception: pass 
+
+async def hype_rotator_loop():
+    log.info("🌪️ Hype Rotator Engine Online (Runs every 6 hours).")
+    await asyncio.sleep(60)
+    while True:
+        try: await rotate_channels()
+        except Exception as e: log.error(f"[Rotator] Loop crashed: {e}")
+        await asyncio.sleep(21600) 
+
+
+===== FILE: plugins/route.py =====
+
+
+===== FILE: plugins/autostart.py =====
+import asyncio
+import logging
+from pyrogram import Client, filters
+
+from pipeline.uploader import upload_loop
+from plugins.autosync import autosync_loop
+from plugins.autopilot import radar_loop
+from plugins.anilist_scheduler import airing_watcher_loop
+from plugins.hype_rotator import hype_rotator_loop
+
+_loops_started = False
+log = logging.getLogger(__name__)
+
+@Client.on_message(filters.all, group=-999)
+async def auto_start_loops(client, message):
+    global _loops_started
+    if not _loops_started:
+        _loops_started = True
+        log.info("🚀 Igniting the Zyric Network Swarm...")
+
+        asyncio.create_task(upload_loop(client))
+        asyncio.create_task(autosync_loop(client))
+        asyncio.create_task(radar_loop())
+        asyncio.create_task(airing_watcher_loop())
+        asyncio.create_task(hype_rotator_loop())
+
+
+===== FILE: plugins/fsub_manager.py =====
+import asyncio
+from pyrogram import Client, filters
+from pyrogram.types import Message
+from pyrogram.errors import ChatAdminRequired
+from database.database import add_fsub_channel, remove_fsub_channel, get_fsub_channels
+from config import ADMINS
+from bot import Bot
+
+@Client.on_message(filters.command("addfsub") & filters.user(ADMINS))
+async def add_fsub_cmd(client: Bot, message: Message):
+    try:
+        channel_id = int(message.command[1])
+    except (IndexError, ValueError):
+        return await message.reply("⚠️ **Usage:** `/addfsub -100123456789`\nMake sure to include the -100!")
+
+    msg = await message.reply("⏳ Checking channel permissions...")
+    try:
+        chat = await client.get_chat(channel_id)
+        invite_link = chat.invite_link or await client.export_chat_invite_link(channel_id)
+        
+        await add_fsub_channel(channel_id, invite_link, chat.title)
+        await client.load_fsub_channels() # 🔄 Dynamically refreshes the bot's memory instantly!
+        
+        await msg.edit(f"✅ **Success!**\nUsers must now join **{chat.title}** to use the bot.")
+    except ChatAdminRequired:
+        await msg.edit("❌ **Failed:** The bot must be promoted to Admin in that channel first to generate an invite link.")
+    except Exception as e:
+        await msg.edit(f"❌ **Error:** `{e}`")
+
+@Client.on_message(filters.command("delfsub") & filters.user(ADMINS))
+async def del_fsub_cmd(client: Bot, message: Message):
+    try:
+        channel_id = int(message.command[1])
+    except (IndexError, ValueError):
+        return await message.reply("⚠️ **Usage:** `/delfsub -100123456789`")
+
+    await remove_fsub_channel(channel_id)
+    await client.load_fsub_channels() # 🔄 Refresh memory
+    await message.reply(f"🗑️ Successfully unlinked `{channel_id}` from the Force Sub requirements.")
+
+@Client.on_message(filters.command("listfsub") & filters.user(ADMINS))
+async def list_fsub_cmd(client: Bot, message: Message):
+    if not client.fsub_channels:
+        return await message.reply("No Force Sub channels are currently active.")
+    
+    text = "📢 **Active Force Sub Channels:**\n\n"
+    for ch in client.fsub_channels:
+        text += f"• **{ch['title']}** (`{ch['id']}`)\n"
+        
+    await message.reply(text)
+
+
+===== FILE: plugins/autoupdater.py =====
+import asyncio
+import logging
+import sqlite3
+from scrapper import AnimePaheScraper
+from pipeline.job_queue import push_job
+from database.database import ledger_episode_exists, SQLITE_PATH
+
+log = logging.getLogger("Updater")
+
+def get_tracked_anime():
+    conn = sqlite3.connect(SQLITE_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    tracked = []
+    try:
+        cur.execute("SELECT anilist_id, title FROM anime_channels")
+        tracked = [dict(row) for row in cur.fetchall()]
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return tracked
+
+async def check_for_new_episodes():
+    tracked = get_tracked_anime()
+    if not tracked: return
+
+    log.info(f"🔄 [Updater] Checking {len(tracked)} anime for new episodes...")
+    scraper = AnimePaheScraper()
+    await scraper.start()
+
+    for anime in tracked:
+        anilist_id, title = anime['anilist_id'], anime['title']
+        try:
+            episodes = await scraper.search_and_get_episodes(title)
+            if not episodes: continue
+
+            new_count = 0
+            for ep_data in episodes:
+                ep_num = int(ep_data["ep_num"])
+                if not ledger_episode_exists(anilist_id, 1, ep_num):
+                    log.info(f"🚨 [Updater] NEW EPISODE: {title} EP{ep_num}")
+                    push_job(anime_title=title, ep_num=ep_num, m3u8_url=ep_data["url"], anilist_id=anilist_id)
+                    new_count += 1
+            if new_count > 0:
+                log.info(f"✅ [Updater] Queued {new_count} new episodes for {title}.")
+        except Exception: pass
+        await asyncio.sleep(4) 
+
+    await scraper.stop()
+    log.info("🏁 [Updater] Weekly sweep complete.")
+
+async def updater_loop():
+    await asyncio.sleep(300)
+    while True:
+        await check_for_new_episodes()
+        log.info("💤 [Updater] Going to sleep for 4 hours...")
+        await asyncio.sleep(14400)
+
+

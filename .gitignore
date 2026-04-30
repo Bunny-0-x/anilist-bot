@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+
+# Virtual env
+venv/
+
+# Logs
+*.log
+worker_logs.txt
+
+# Telegram sessions (CRITICAL)
+*.session
+*.session-journal
+
+# Cookies / auth
+zyric_cookies*.txt
+
+# State files
+zyric_state*.json
+
+# OS junk
+.DS_Store
+downloads/
